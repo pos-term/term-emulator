@@ -10,6 +10,26 @@ POS terminal emulator on Raspberry Pi: amount entry and operation confirmation v
 
 Download [Raspberry Pi OS Lite (64-bit)](https://www.raspberrypi.com/software/operating-systems/). Create an `img/` directory at the repository root and keep the downloaded `.img.xz` archive and unpacked `.img` file there. Git ignores both formats in this directory.
 
+Run `xz -dk img/*.img.xz` from the repository root to unpack the archive and keep the original. QEMU uses a working copy of the image under `.qemu/`.
+
+## Installing and running on Linux (Arch, CachyOS, and other Arch-based distributions)
+
+Install the packages for emulating a Raspberry Pi 4 and preparing the boot partition.
+
+```sh
+sudo pacman -S --needed qemu-system-aarch64 dtc mtools util-linux python openssl xz
+```
+
+After unpacking the image, create a user on the first run. OpenSSL prompts for the guest login password.
+
+```sh
+./scripts/run_pi --user terminal
+```
+
+Sign in as `terminal` when `raspberrypi login:` appears. The first boot can take several minutes on x86_64. For subsequent runs, use `./scripts/run_pi`. If `img/` contains multiple `.img` files, pass the desired path as an argument. To shut down cleanly, run `sudo poweroff` inside the guest.
+
+The launcher runs as a regular user and opens the Raspberry Pi OS console in your terminal. On x86_64, QEMU emulates ARM64 in software. The guest gets an IPv4 address through DHCP on the QEMU network.
+
 ## Running on macOS
 
 Install Python 3 and QEMU with the `raspi4b` machine model (`brew install qemu`). First-user setup requires OpenSSL (`brew install openssl`).
@@ -64,14 +84,14 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o .terminal/pi/
 
 ## Testing payments in Raspberry Pi OS under QEMU
 
-Use 64-bit Raspberry Pi OS Lite based on Debian 13 (Trixie) for the guest. On macOS, start `infra` with a Kafka address the guest can use from the broker metadata. Then serve the ARM64 executable from a separate console.
+Use 64-bit Raspberry Pi OS Lite based on Debian 13 (Trixie) for the guest. On the host, start `infra` with a Kafka address the guest can use from the broker metadata. Then serve the ARM64 executable from a separate console.
 
 ```sh
 KAFKA_EXTERNAL_HOST=10.0.2.2 docker compose -f ../infra/docker-compose.yml up -d --build payment-processor
 python3 -m http.server 8000 --bind 127.0.0.1 --directory .terminal/pi
 ```
 
-After signing in to the guest, wait for the IPv4 address `10.0.2.15`, then check the route, Kafka port and time. The launcher passes the macOS time to systemd at boot. Compare `date -u` with the host before submitting the first payment, especially after pausing the VM.
+After signing in to the guest, wait for the IPv4 address `10.0.2.15`, then check the route, Kafka port and time. The launcher passes the host time to systemd at boot. Compare `date -u` with the host before submitting the first payment, especially after pausing the VM.
 
 ```sh
 ip -br -4 addr
@@ -80,7 +100,7 @@ timeout 5 bash -c 'exec 3<>/dev/tcp/10.0.2.2/9094'
 date -u
 ```
 
-If the clocks differ and NTP has yet to synchronize, set the time from the HTTP `Date` header returned by the macOS server.
+If the clocks differ and NTP has yet to synchronize, set the time from the HTTP `Date` header returned by the server on the host.
 
 ```sh
 host_date=$(curl -fsSI http://10.0.2.2:8000/terminal | sed -n 's/^Date: //p' | tr -d '\r')
