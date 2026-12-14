@@ -8,6 +8,7 @@ require (
 	github.com/twmb/franz-go/pkg/kadm v1.18.0
 	github.com/twmb/franz-go/pkg/kfake v0.0.0-20260927204940-b5a45ccfdf7e
 	github.com/twmb/franz-go/pkg/kmsg v1.14.0
+	github.com/warthog618/go-gpiocdev v0.10.0
 	modernc.org/sqlite v1.62.0
 )
 

@@ -2,7 +2,7 @@
 
 > **Язык / Language:** Русский | [English](i18n/en/README.md)
 
-Эмулятор POS-терминала на Raspberry Pi: приём суммы и подтверждения операции через GPIO (кнопки/энкодер), индикация статуса транзакции, локальная очередь событий при потере сети и публикация транзакций в Kafka.
+Эмулятор POS-терминала на Raspberry Pi: приём суммы и подтверждения операции через GPIO (три кнопки), индикация статуса транзакции, локальная очередь событий при потере сети и публикация транзакций в Kafka.
 
 > Общая информация по проекту и участниках: https://github.com/pos-term/.github/blob/main/profile/README.md
 
@@ -105,6 +105,84 @@ cat terminal.log
 kill -TERM "$worker"
 wait "$worker"
 sudo poweroff
+```
+
+## Три кнопки и индикатор в QEMU
+
+Проверено в QEMU `raspi4b` с Raspberry Pi OS Trixie 64-bit, ядро `6.18.65+rpt-rpi-v8`. На Linux для загрузки образа использовался [лаунчер run_pi](https://github.com/pos-term/term-emulator/blob/f8c8a2272030fc0d2871f4f6a3b10cd8c32562a2/scripts/run_pi). Физическая плата для проверки не нужна.
+
+Самый простой вариант запускается и на обычном Linux.
+
+```sh
+go run ./cmd/terminal -gpio-step 75 gpio
+```
+
+По умолчанию `-gpio-chip console` имитирует три кнопки. Вводите по одной команде с Enter. `+` прибавляет шаг, `-` вычитает его до нуля, `ok` сохраняет положительную сумму в SQLite, `q` завершает ввод. Шаг задаётся в копейках, по умолчанию 100. Сумма остаётся выбранной, следующее отдельное `ok` создаёт новый платёж.
+
+`Amount` показывает текущий ввод. `Last` показывает сумму, `transaction_id` и статус последнего сохранённого платежа этого сеанса. Пока кассир выбирает следующую сумму, статус обновляется раз в 250 мс.
+
+| Индикация | Что произошло |
+| --- | --- |
+| `waiting for delivery` | Платёж в очереди, ещё нет `sent_at` и `result` |
+| `waiting for decision` | Есть `sent_at`, ещё нет `result` |
+| `success` или `failed` с причиной | Получен `result`, даже если `sent_at` ещё не записан |
+| `SQLite save error` | Не удалось сохранить новый платёж. В `Last` остаётся предыдущий |
+
+### Проверка с Kafka
+
+Соберите ARM64-бинарник и перенесите в гостевую систему по инструкции выше. На тестовом хосте со стендом `infra` и `KAFKA_EXTERNAL_HOST=10.0.2.2` приостановите Kafka командой `docker compose -f ../infra/docker-compose.yml pause kafka`. В госте запустите оба процесса с одной базой и идентификатором.
+
+```sh
+./terminal -db ./gpio.db -terminal-id pi-demo -brokers 10.0.2.2:9094 run >worker.log 2>&1 &
+worker=$!
+./terminal -db ./gpio.db -terminal-id pi-demo -gpio-step 5000001 gpio
+```
+
+1. Введите `ok` при нуле. Платёж не создаётся. Затем введите `+` и `ok` на отдельных строках. Для 50000.01 RUB появится `waiting for delivery`.
+2. Выполните на хосте `docker compose -f ../infra/docker-compose.yml unpause kafka`. Дождитесь `success` с тем же ID. Короткое ожидание решения может пройти между обновлениями.
+3. Ещё раз введите `+` и `ok`. При стандартном лимите процессора для 100000.02 RUB появится `failed LIMIT_EXCEEDED`.
+4. Введите `q`, проверьте обе записи и остановите воркер.
+
+```sh
+./terminal -db ./gpio.db -terminal-id pi-demo list
+kill -TERM "$worker"
+wait "$worker"
+```
+
+### Проверка GPIO-линий в госте
+
+Аппаратный ввод использует [go-gpiocdev](https://github.com/warthog618/go-gpiocdev) и три входа с подтяжкой вверх. Для проверки в QEMU использован [gpio-mockup](https://docs.kernel.org/admin-guide/gpio/gpio-mockup.html). На этом образе `gpiodetect` показал `gpiochip2 [gpio-mockup-A]`. Если номер отличается, измените переменную `chip` ниже. На эмулируемом контроллере Pi 4 открытие входов проверено командой `./terminal -gpio-chip gpiochip0 gpio`. Схема для 40-контактного разъёма Pi 4 приведена по [распиновке](https://pinout.xyz/) и физически не проверялась.
+
+| Кнопка | Линия и флаг | Контакт Pi 4 |
+| --- | --- | --- |
+| + | `-gpio-plus 17` | 11 |
+| − | `-gpio-minus 27` | 13 |
+| OK | `-gpio-ok 22` | 15 |
+
+Каждая нормально разомкнутая кнопка замыкает свой вход на общий GND (контакт 6). В эмуляции 0 означает нажатие, 1 — отпускание. Опрос идёт каждые 5 мс. Нажатие и отпускание должны длиться не менее 30 мс каждое. При старте отпустите все кнопки.
+
+```sh
+sudo modprobe gpio-mockup gpio_mockup_ranges=-1,32
+udevadm settle
+gpiodetect
+chip=gpiochip2
+./terminal -db ./mock.db -terminal-id pi-mock -gpio-chip "$chip" \
+  -gpio-plus 17 -gpio-minus 27 -gpio-ok 22 -gpio-step 5000001 gpio &
+panel=$!
+sleep 1
+level() { echo "$2" | sudo tee "/sys/kernel/debug/gpio-mockup/$chip/$1" >/dev/null; }
+press() { level "$1" 0; sleep 0.15; level "$1" 1; sleep 0.15; }
+press 17
+level 22 0; sleep 6; level 22 1
+./terminal -db ./mock.db -terminal-id pi-mock list
+```
+
+В новой базе будет одна запись. Для повторного платежа выполните `press 22`. Для проверки доставки запустите `run` с `-db ./mock.db -terminal-id pi-mock` и тем же адресом Kafka. По окончании остановите процессы и выгрузите тестовый модуль.
+
+```sh
+kill -TERM "$panel"
+wait "$panel"
+sudo modprobe -r gpio-mockup
 ```
 
 ## Проверки доставки

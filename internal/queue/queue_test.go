@@ -1,11 +1,21 @@
 package queue
 
 import (
+	"database/sql"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
 )
+
+func TestGetScopesPaymentToTerminal(t *testing.T) {
+	q := openQueue(t, filepath.Join(t.TempDir(), "queue.db"))
+	tx := enqueue(t, q, "term-001")
+	if _, err := q.Get(t.Context(), "term-002", tx.TransactionID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("read payment from another terminal: %v", err)
+	}
+}
 
 func TestDeliverySurvivesRestart(t *testing.T) {
 	ctx := t.Context()
