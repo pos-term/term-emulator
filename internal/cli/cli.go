@@ -27,8 +27,14 @@ func Run(ctx context.Context, args []string, in io.Reader, out, prompts io.Write
 	id := flags.String("terminal-id", "term-001", "terminal identifier")
 	path := flags.String("db", ".terminal/queue.db", "SQLite queue file")
 	brokers := flags.String("brokers", "localhost:9094", "comma-separated Kafka addresses for run")
+	var buttons gpioConfig
+	flags.StringVar(&buttons.chip, "gpio-chip", "console", "button input for gpio: console or Linux GPIO chip (e.g. gpiochip0)")
+	flags.IntVar(&buttons.pins[0], "gpio-plus", 17, "GPIO line for +")
+	flags.IntVar(&buttons.pins[1], "gpio-minus", 27, "GPIO line for -")
+	flags.IntVar(&buttons.pins[2], "gpio-ok", 22, "GPIO line for OK")
+	flags.Int64Var(&buttons.step, "gpio-step", 100, "amount per press in kopecks")
 	flags.Usage = func() {
-		fmt.Fprintln(prompts, "Usage: terminal [flags] <submit|list|run>")
+		fmt.Fprintln(prompts, "Usage: terminal [flags] <submit|list|run|gpio>")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
@@ -38,9 +44,9 @@ func Run(ctx context.Context, args []string, in io.Reader, out, prompts io.Write
 		return err
 	}
 	command := flags.Arg(0)
-	if flags.NArg() != 1 || (command != "submit" && command != "list" && command != "run") {
+	if flags.NArg() != 1 || (command != "submit" && command != "list" && command != "run" && command != "gpio") {
 		flags.Usage()
-		return errors.New("expected the submit, list or run command")
+		return errors.New("expected the submit, list, run or gpio command")
 	}
 	if !terminalIDPattern.MatchString(*id) {
 		return errors.New("terminal ID must contain 1–64 letters, digits, hyphens or underscores")
@@ -48,12 +54,20 @@ func Run(ctx context.Context, args []string, in io.Reader, out, prompts io.Write
 	if *path == "" {
 		return errors.New("database path cannot be empty")
 	}
+	if command == "gpio" {
+		if err := buttons.validate(); err != nil {
+			return err
+		}
+	}
 	db, err := queue.Open(ctx, *path)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 
+	if command == "gpio" {
+		return runGPIO(ctx, db, *id, buttons, in, out)
+	}
 	if command == "run" {
 		return runKafka(ctx, db, *id, *brokers, prompts)
 	}

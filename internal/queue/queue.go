@@ -17,6 +17,8 @@ const timestampLayout = "2006-01-02T15:04:05.000Z"
 
 const transactionColumns = `transaction_id, terminal_id, amount_minor, currency, created_at, seq, schema_version`
 
+const paymentColumns = transactionColumns + `, sent_at, result_status, result_reason, processed_at`
+
 // Transaction contains the fields of a pos.transactions.v1 message.
 type Transaction struct {
 	SchemaVersion int    `json:"schema_version"`
@@ -113,7 +115,7 @@ func (q *Queue) Enqueue(ctx context.Context, terminalID string, amountMinor int6
 
 func (q *Queue) List(ctx context.Context, terminalID string) ([]Payment, error) {
 	rows, err := q.db.QueryContext(ctx, `
-		SELECT `+transactionColumns+`, sent_at, result_status, result_reason, processed_at
+		SELECT `+paymentColumns+`
 		FROM queued_transactions WHERE terminal_id = ? ORDER BY seq`, terminalID)
 	if err != nil {
 		return nil, fmt.Errorf("read queue: %w", err)
@@ -122,20 +124,35 @@ func (q *Queue) List(ctx context.Context, terminalID string) ([]Payment, error) 
 
 	var payments []Payment
 	for rows.Next() {
-		var payment Payment
-		var result Result
-		var status, processedAt sql.NullString
-		if err := rows.Scan(append(payment.scanFields(), &payment.SentAt, &status, &result.Reason, &processedAt)...); err != nil {
-			return nil, fmt.Errorf("read payment: %w", err)
-		}
-		if status.Valid {
-			result.Status = status.String
-			result.ProcessedAt = processedAt.String
-			payment.Result = &result
+		payment, err := scanPayment(rows)
+		if err != nil {
+			return nil, err
 		}
 		payments = append(payments, payment)
 	}
 	return payments, rows.Err()
+}
+
+// Get reads a single payment, including any updates made by the delivery workers.
+func (q *Queue) Get(ctx context.Context, terminalID, transactionID string) (Payment, error) {
+	return scanPayment(q.db.QueryRowContext(ctx, `
+		SELECT `+paymentColumns+` FROM queued_transactions
+		WHERE terminal_id = ? AND transaction_id = ?`, terminalID, transactionID))
+}
+
+func scanPayment(row interface{ Scan(...any) error }) (Payment, error) {
+	var payment Payment
+	var result Result
+	var status, processedAt sql.NullString
+	if err := row.Scan(append(payment.scanFields(), &payment.SentAt, &status, &result.Reason, &processedAt)...); err != nil {
+		return Payment{}, fmt.Errorf("read payment: %w", err)
+	}
+	if status.Valid {
+		result.Status = status.String
+		result.ProcessedAt = processedAt.String
+		payment.Result = &result
+	}
+	return payment, nil
 }
 
 // NextUnsent returns the oldest payment still needing delivery for this terminal.

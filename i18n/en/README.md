@@ -2,7 +2,7 @@
 
 > **Language:** English | [Русский](../../README.md)
 
-POS terminal emulator on Raspberry Pi: amount entry and operation confirmation via GPIO (buttons/encoder), transaction status indication, local event queue on network failure, and publishing transactions to Kafka.
+POS terminal emulator on Raspberry Pi: amount entry and operation confirmation via GPIO (three buttons), transaction status indication, local event queue on network failure, and publishing transactions to Kafka.
 
 > General project information and participants: https://github.com/pos-term/.github/blob/main/i18n/README_EN.md
 
@@ -105,6 +105,84 @@ cat terminal.log
 kill -TERM "$worker"
 wait "$worker"
 sudo poweroff
+```
+
+## Three buttons and payment status in QEMU
+
+Tested on QEMU `raspi4b` with 64-bit Raspberry Pi OS Trixie and kernel `6.18.65+rpt-rpi-v8`. The Linux host used the [run_pi launcher](https://github.com/pos-term/term-emulator/blob/f8c8a2272030fc0d2871f4f6a3b10cd8c32562a2/scripts/run_pi). No physical board is required.
+
+The simplest setup also runs on a regular Linux host.
+
+```sh
+go run ./cmd/terminal -gpio-step 75 gpio
+```
+
+The default `-gpio-chip console` simulates three buttons. Enter one command per line. `+` adds one step, `-` subtracts one step down to zero, `ok` saves a positive amount in SQLite and `q` quits. The step is in kopecks and defaults to 100. The amount stays selected, so another `ok` creates a separate payment.
+
+`Amount` shows the current selection. `Last` shows the amount, `transaction_id` and status of the last payment saved in this session. The status refreshes every 250 ms while you select the next amount.
+
+| Display | Meaning |
+| --- | --- |
+| `waiting for delivery` | Queued with neither `sent_at` nor `result` |
+| `waiting for decision` | Has `sent_at` and awaits `result` |
+| `success` or `failed` with a reason | Has `result`, even if `sent_at` is missing |
+| `SQLite save error` | Could not save a new payment. `Last` still shows the previous one |
+
+### Testing with Kafka
+
+Build the ARM64 executable and transfer it to the guest as described above. On the test host with the `infra` stack and `KAFKA_EXTERNAL_HOST=10.0.2.2`, run `docker compose -f ../infra/docker-compose.yml pause kafka`. In the guest, start both processes with the same database and terminal ID.
+
+```sh
+./terminal -db ./gpio.db -terminal-id pi-demo -brokers 10.0.2.2:9094 run >worker.log 2>&1 &
+worker=$!
+./terminal -db ./gpio.db -terminal-id pi-demo -gpio-step 5000001 gpio
+```
+
+1. Enter `ok` at zero. No payment is created. Enter `+` and `ok` on separate lines. Expect `waiting for delivery` for 50000.01 RUB.
+2. Run `docker compose -f ../infra/docker-compose.yml unpause kafka` on the host. Wait for `success` with the same ID. A quick decision can arrive between refreshes.
+3. Enter `+` and `ok` again. With the default processor limit, expect `failed LIMIT_EXCEEDED` for 100000.02 RUB.
+4. Enter `q`, inspect both rows and stop the worker.
+
+```sh
+./terminal -db ./gpio.db -terminal-id pi-demo list
+kill -TERM "$worker"
+wait "$worker"
+```
+
+### Testing GPIO lines in the guest
+
+The hardware input uses [go-gpiocdev](https://github.com/warthog618/go-gpiocdev) and three inputs with pull-ups. The QEMU test used [gpio-mockup](https://docs.kernel.org/admin-guide/gpio/gpio-mockup.html). On this image `gpiodetect` reported `gpiochip2 [gpio-mockup-A]`. Adjust the `chip` variable below if the number differs. Opening inputs on the emulated Pi 4 controller was verified with `./terminal -gpio-chip gpiochip0 gpio`. The [Pi 4 header mapping](https://pinout.xyz/) below has not been tested on physical hardware.
+
+| Button | Line and flag | Pi 4 header pin |
+| --- | --- | --- |
+| + | `-gpio-plus 17` | 11 |
+| − | `-gpio-minus 27` | 13 |
+| OK | `-gpio-ok 22` | 15 |
+
+Each normally open button connects its input to common GND (pin 6). In the simulation, 0 presses the button and 1 releases it. GPIO polling runs every 5 ms. Both a press and a release must be stable for 30 ms. Release all buttons at startup.
+
+```sh
+sudo modprobe gpio-mockup gpio_mockup_ranges=-1,32
+udevadm settle
+gpiodetect
+chip=gpiochip2
+./terminal -db ./mock.db -terminal-id pi-mock -gpio-chip "$chip" \
+  -gpio-plus 17 -gpio-minus 27 -gpio-ok 22 -gpio-step 5000001 gpio &
+panel=$!
+sleep 1
+level() { echo "$2" | sudo tee "/sys/kernel/debug/gpio-mockup/$chip/$1" >/dev/null; }
+press() { level "$1" 0; sleep 0.15; level "$1" 1; sleep 0.15; }
+press 17
+level 22 0; sleep 6; level 22 1
+./terminal -db ./mock.db -terminal-id pi-mock list
+```
+
+A fresh database will have one payment. Run `press 22` for another payment of the same amount. To test delivery, start `run` with `-db ./mock.db -terminal-id pi-mock` and the same Kafka address. Stop the processes and unload the test module when done.
+
+```sh
+kill -TERM "$panel"
+wait "$panel"
+sudo modprobe -r gpio-mockup
 ```
 
 ## Delivery checks
